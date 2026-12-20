@@ -444,6 +444,30 @@ def _fork_messages(
     return [*effective, HumanMessage(content=task)]
 
 
+def _subagent_reply_messages(
+    result_messages: Sequence[AnyMessage],
+    input_messages: Sequence[AnyMessage],
+) -> Sequence[AnyMessage]:
+    """Return only the messages produced by the subagent invocation.
+
+    When a subagent preserves the incoming task message (such as a forked
+    subagent retaining parent history), slice after that boundary so fallback
+    scanning cannot walk back into inherited parent `AIMessage`s. Custom
+    `CompiledSubAgent` runnables that return a fresh message list without the
+    incoming prompt are returned unchanged.
+    """
+    if not input_messages:
+        return result_messages
+    task_id = getattr(input_messages[-1], "id", None)
+    if task_id is not None:
+        for idx in range(len(result_messages) - 1, -1, -1):
+            if getattr(result_messages[idx], "id", None) == task_id:
+                return result_messages[idx + 1 :]
+    if len(result_messages) >= len(input_messages) and all(result_messages[i] == input_messages[i] for i in range(len(input_messages))):
+        return result_messages[len(input_messages) :]
+    return result_messages
+
+
 DEFAULT_SUBAGENT_PROMPT = """In order to complete the objective that the user asks of you, you have access to a number of standard tools.
 
 The calling agent only sees your final assistant message, not your intermediate work, tool results, or status tracking. Ensure your final
@@ -852,6 +876,7 @@ def _build_task_tool(  # noqa: C901, PLR0915
             k: v for k, v in result.items() if k not in _EXCLUDED_STATE_KEYS and k not in private_state_keys and not _is_unchanged(k, v, inputs)
         }
 
+        reply_messages = _subagent_reply_messages(result["messages"], inputs.get("messages", []))
         structured = result.get("structured_response")
         if structured is not None:
             if hasattr(structured, "model_dump_json"):
@@ -860,15 +885,15 @@ def _build_task_tool(  # noqa: C901, PLR0915
                 content = json.dumps(dataclasses.asdict(structured))
             else:
                 content = json.dumps(structured)
-        elif refusal := _refusal_in(result["messages"][-1] if result["messages"] else None):
+        elif refusal := _refusal_in(reply_messages[-1] if reply_messages else None):
             content = _refusal_notice(refusal)
         else:
-            # Walk back to the last AIMessage with non-empty text. Anthropic
-            # occasionally emits a trailing empty `end_turn` AIMessage after a
-            # successful final tool call, which would otherwise be forwarded
-            # as an empty ToolMessage.
+            # Walk back through messages produced by this subagent run to the
+            # last AIMessage with non-empty text. Anthropic occasionally emits a
+            # trailing empty `end_turn` AIMessage after a successful final tool
+            # call, which would otherwise be forwarded as an empty ToolMessage.
             content = ""
-            for msg in reversed(result["messages"]):
+            for msg in reversed(reply_messages):
                 if isinstance(msg, AIMessage):
                     text = msg.text.rstrip() if msg.text else ""
                     if text:

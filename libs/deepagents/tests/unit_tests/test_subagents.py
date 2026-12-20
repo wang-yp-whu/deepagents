@@ -1899,6 +1899,218 @@ class TestSubAgents:
         assert len(tool_messages) == 1
         assert tool_messages[0].content == "The real answer from the subagent."
 
+    def test_forked_subagent_empty_ai_message_does_not_leak_parent_message(self) -> None:
+        """A forked subagent ending with an empty AIMessage must not return a parent AIMessage."""
+        parent = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {"description": "Do fork work", "subagent_type": "forker"},
+                                "id": "call_fork_empty",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="Done"),
+                ]
+            )
+        )
+        forker = GenericFakeChatModel(messages=iter([AIMessage(content="")]))
+        agent = create_deep_agent(
+            model=parent,
+            subagents=[
+                {
+                    "name": "forker",
+                    "description": "A forked subagent",
+                    "mode": "fork",
+                    "model": forker,
+                }
+            ],
+        )
+
+        result = agent.invoke(
+            {
+                "messages": [
+                    HumanMessage(content="turn 1"),
+                    AIMessage(content="PARENT_PREVIOUS_ANSWER"),
+                    HumanMessage(content="turn 2"),
+                ]
+            }
+        )
+
+        tool_messages = [msg for msg in result["messages"] if isinstance(msg, ToolMessage) and msg.tool_call_id == "call_fork_empty"]
+        assert len(tool_messages) == 1
+        assert tool_messages[0].content == ""
+
+    async def test_forked_subagent_empty_ai_message_async_does_not_leak_parent_message(self) -> None:
+        """Async forked subagent path also stops fallback at the fork task boundary."""
+        parent = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {"description": "Do fork work", "subagent_type": "forker"},
+                                "id": "call_fork_empty_async",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="Done"),
+                ]
+            )
+        )
+        forker = GenericFakeChatModel(messages=iter([AIMessage(content="")]))
+        agent = create_deep_agent(
+            model=parent,
+            subagents=[
+                {
+                    "name": "forker",
+                    "description": "A forked subagent",
+                    "mode": "fork",
+                    "model": forker,
+                }
+            ],
+        )
+
+        result = await agent.ainvoke(
+            {
+                "messages": [
+                    HumanMessage(content="turn 1"),
+                    AIMessage(content="PARENT_PREVIOUS_ANSWER"),
+                    HumanMessage(content="turn 2"),
+                ]
+            }
+        )
+
+        tool_messages = [msg for msg in result["messages"] if isinstance(msg, ToolMessage) and msg.tool_call_id == "call_fork_empty_async"]
+        assert len(tool_messages) == 1
+        assert tool_messages[0].content == ""
+
+    def test_forked_subagent_trailing_empty_ai_falls_back_to_own_prior_ai_message(self) -> None:
+        """A forked subagent still falls back to its own earlier non-empty AIMessage."""
+
+        @tool
+        def ping() -> str:
+            """Return pong."""
+            return "pong"
+
+        parent = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {"description": "Run ping and summarize", "subagent_type": "forker"},
+                                "id": "call_fork_own_fallback",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="Done"),
+                ]
+            )
+        )
+        forker = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="Subagent intermediate answer.",
+                        tool_calls=[{"name": "ping", "args": {}, "id": "call_ping", "type": "tool_call"}],
+                    ),
+                    AIMessage(content=""),
+                ]
+            )
+        )
+        agent = create_deep_agent(
+            model=parent,
+            tools=[ping],
+            subagents=[
+                {
+                    "name": "forker",
+                    "description": "A forked subagent",
+                    "mode": "fork",
+                    "model": forker,
+                }
+            ],
+        )
+
+        result = agent.invoke(
+            {
+                "messages": [
+                    HumanMessage(content="turn 1"),
+                    AIMessage(content="PARENT_PREVIOUS_ANSWER"),
+                    HumanMessage(content="turn 2"),
+                ]
+            }
+        )
+
+        tool_messages = [msg for msg in result["messages"] if isinstance(msg, ToolMessage) and msg.tool_call_id == "call_fork_own_fallback"]
+        assert len(tool_messages) == 1
+        assert tool_messages[0].content == "Subagent intermediate answer."
+
+    def test_forked_compiled_subagent_empty_ai_message_does_not_leak_parent_message(self) -> None:
+        """A forked CompiledSubAgent preserving incoming history must not leak parent AIMessages."""
+        mock_subagent = RunnableLambda(
+            lambda state: {
+                "messages": [
+                    *state["messages"],
+                    AIMessage(content=""),
+                ],
+            }
+        )
+        parent = GenericFakeChatModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "args": {"description": "Do fork work", "subagent_type": "compiled_forker"},
+                                "id": "call_compiled_fork_empty",
+                                "type": "tool_call",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="Done"),
+                ]
+            )
+        )
+        agent = create_deep_agent(
+            model=parent,
+            subagents=[
+                CompiledSubAgent(
+                    name="compiled_forker",
+                    description="A compiled forked subagent",
+                    mode="fork",
+                    runnable=mock_subagent,
+                )
+            ],
+        )
+
+        result = agent.invoke(
+            {
+                "messages": [
+                    HumanMessage(content="turn 1"),
+                    AIMessage(content="PARENT_PREVIOUS_ANSWER"),
+                    HumanMessage(content="turn 2"),
+                ]
+            }
+        )
+
+        tool_messages = [msg for msg in result["messages"] if isinstance(msg, ToolMessage) and msg.tool_call_id == "call_compiled_fork_empty"]
+        assert len(tool_messages) == 1
+        assert tool_messages[0].content == ""
+
     def test_subagent_streaming_emits_messages_and_updates_from_subgraph(self) -> None:
         """Test end-to-end subagent streaming with `subgraphs=True`.
 
