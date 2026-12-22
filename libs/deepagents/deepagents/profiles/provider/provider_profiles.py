@@ -410,6 +410,42 @@ def apply_provider_profile(
     return merged
 
 
+def _merge_init_kwargs_factories(
+    base_factory: Callable[[], dict[str, Any]] | None,
+    override_kwargs: Mapping[str, Any],
+    override_factory: Callable[[], dict[str, Any]] | None,
+) -> Callable[[], dict[str, Any]] | None:
+    """Combine `init_kwargs_factory` callables while preserving layer precedence.
+
+    When `base_factory` is present, its output sits beneath both
+    `override_kwargs` and `override_factory` so an override profile's static
+    `init_kwargs` are not overwritten by the base profile's factory at
+    resolution time.
+    """
+    if base_factory is None:
+        return override_factory
+    if not override_kwargs and override_factory is None:
+        return base_factory
+
+    def chained_factory() -> dict[str, Any]:
+        try:
+            result = {**base_factory()}
+        except Exception:
+            logger.exception("Base init_kwargs_factory in chained ProviderProfile raised; override factory will not run.")
+            raise
+        if override_kwargs:
+            result.update(override_kwargs)
+        if override_factory is not None:
+            try:
+                result.update(override_factory())
+            except Exception:
+                logger.exception("Override init_kwargs_factory in chained ProviderProfile raised.")
+                raise
+        return result
+
+    return chained_factory
+
+
 def _merge_provider_profiles(base: ProviderProfile, override: ProviderProfile) -> ProviderProfile:
     """Merge two provider profiles, layering `override` on top of `base`.
 
@@ -420,9 +456,13 @@ def _merge_provider_profiles(base: ProviderProfile, override: ProviderProfile) -
     `pre_init` callables chain: both run in order (base first, then override)
     when both are set. Exceptions from either propagate and halt the chain.
 
-    `init_kwargs_factory` callables chain: both are invoked at resolution time
-    and their outputs merged with override winning per key. When only one
-    profile sets a field, the merged profile uses that side directly.
+    `init_kwargs_factory` callables chain while preserving profile precedence:
+    `base.init_kwargs` < `base.init_kwargs_factory()` < `override.init_kwargs`
+    < `override.init_kwargs_factory()`. When `base` defines a factory and
+    `override` sets `init_kwargs` (with or without its own factory), the
+    resulting factory applies `override.init_kwargs` after `base`'s factory so
+    model-specific or later registrations are never overwritten by base
+    defaults.
 
     Args:
         base: Lower-priority profile, typically from the provider.
@@ -457,26 +497,11 @@ def _merge_provider_profiles(base: ProviderProfile, override: ProviderProfile) -
     else:
         pre_init = override.pre_init or base.pre_init
 
-    if base.init_kwargs_factory is not None and override.init_kwargs_factory is not None:
-        base_factory = base.init_kwargs_factory
-        override_factory = override.init_kwargs_factory
-
-        def chained_factory() -> dict[str, Any]:
-            try:
-                result = {**base_factory()}
-            except Exception:
-                logger.exception("Base init_kwargs_factory in chained ProviderProfile raised; override factory will not run.")
-                raise
-            try:
-                result.update(override_factory())
-            except Exception:
-                logger.exception("Override init_kwargs_factory in chained ProviderProfile raised.")
-                raise
-            return result
-
-        init_kwargs_factory: Callable[[], dict[str, Any]] | None = chained_factory
-    else:
-        init_kwargs_factory = override.init_kwargs_factory or base.init_kwargs_factory
+    init_kwargs_factory = _merge_init_kwargs_factories(
+        base.init_kwargs_factory,
+        override.init_kwargs,
+        override.init_kwargs_factory,
+    )
 
     return ProviderProfile(
         init_kwargs={**base.init_kwargs, **override.init_kwargs},

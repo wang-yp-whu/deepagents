@@ -932,6 +932,119 @@ class TestMergeProviderProfiles:
             "shared": "override",
         }
 
+    def test_override_init_kwargs_beats_base_init_kwargs_factory(self) -> None:
+        """An override's static `init_kwargs` must not be clobbered by the base factory."""
+        original = dict(_PROVIDER_PROFILES)
+        try:
+            register_provider_profile(
+                "precedence_prov",
+                ProviderProfile(
+                    init_kwargs={"only_base_static": "bs", "base_both": "bs"},
+                    init_kwargs_factory=lambda: {
+                        "base_both": "bf",
+                        "shared": "base_factory",
+                        "only_base_factory": "bf",
+                    },
+                ),
+            )
+            register_provider_profile(
+                "precedence_prov:custom-model",
+                ProviderProfile(init_kwargs={"shared": "override_static", "only_override": "os"}),
+            )
+            resolved = apply_provider_profile("precedence_prov:custom-model")
+            assert resolved == {
+                "only_base_static": "bs",
+                "base_both": "bf",
+                "only_base_factory": "bf",
+                "shared": "override_static",
+                "only_override": "os",
+            }
+        finally:
+            _PROVIDER_PROFILES.clear()
+            _PROVIDER_PROFILES.update(original)
+
+    def test_full_layer_precedence_across_static_and_factory(self) -> None:
+        """Precedence order: base static < base factory < override static < override factory < caller."""
+        original = dict(_PROVIDER_PROFILES)
+        try:
+            register_provider_profile(
+                "layered_prov",
+                ProviderProfile(
+                    init_kwargs={"k1": "bs", "k2": "bs", "k3": "bs", "k4": "bs", "k5": "bs"},
+                    init_kwargs_factory=lambda: {"k2": "bf", "k3": "bf", "k4": "bf", "k5": "bf"},
+                ),
+            )
+            register_provider_profile(
+                "layered_prov:m1",
+                ProviderProfile(
+                    init_kwargs={"k3": "os", "k4": "os", "k5": "os"},
+                    init_kwargs_factory=lambda: {"k4": "of", "k5": "of"},
+                ),
+            )
+            resolved = apply_provider_profile("layered_prov:m1", {"k5": "caller"})
+            assert resolved == {
+                "k1": "bs",
+                "k2": "bf",
+                "k3": "os",
+                "k4": "of",
+                "k5": "caller",
+            }
+        finally:
+            _PROVIDER_PROFILES.clear()
+            _PROVIDER_PROFILES.update(original)
+
+    def test_three_layer_merge_preserves_static_override_over_base_factory(self) -> None:
+        """Chaining three registrations keeps middle static overrides ahead of the base factory."""
+        original = dict(_PROVIDER_PROFILES)
+        try:
+            register_provider_profile(
+                "tri_prov",
+                ProviderProfile(init_kwargs_factory=lambda: {"a": "p1", "b": "p1", "c": "p1"}),
+            )
+            register_provider_profile(
+                "tri_prov",
+                ProviderProfile(init_kwargs={"a": "p2", "b": "p2"}),
+            )
+            register_provider_profile(
+                "tri_prov:model",
+                ProviderProfile(init_kwargs={"a": "p3"}),
+            )
+            assert apply_provider_profile("tri_prov:model") == {"a": "p3", "b": "p2", "c": "p1"}
+        finally:
+            _PROVIDER_PROFILES.clear()
+            _PROVIDER_PROFILES.update(original)
+
+    def test_builtin_openrouter_and_nvidia_profiles_overridden_by_init_kwargs(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Static `init_kwargs` overrides take effect on built-in factory-backed profiles."""
+        monkeypatch.delenv("OPENROUTER_APP_URL", raising=False)
+        monkeypatch.delenv("OPENROUTER_APP_TITLE", raising=False)
+        monkeypatch.delenv("DEEPAGENTS_OPENROUTER_ALLOW_AZURE", raising=False)
+        original = dict(_PROVIDER_PROFILES)
+        try:
+            register_provider_profile(
+                "openrouter:anthropic/claude-sonnet-4",
+                ProviderProfile(
+                    init_kwargs={
+                        "app_title": "My Custom App",
+                        "openrouter_provider": {"only": ["anthropic"]},
+                    }
+                ),
+            )
+            resolved_openrouter = apply_provider_profile("openrouter:anthropic/claude-sonnet-4", run_pre_init=False)
+            assert resolved_openrouter["app_title"] == "My Custom App"
+            assert resolved_openrouter["openrouter_provider"] == {"only": ["anthropic"]}
+            assert resolved_openrouter["app_url"] == "https://github.com/langchain-ai/deepagents"
+
+            register_provider_profile(
+                "nvidia:meta/llama-3.3-70b-instruct",
+                ProviderProfile(init_kwargs={"default_headers": {"X-Custom": "1"}}),
+            )
+            resolved_nvidia = apply_provider_profile("nvidia:meta/llama-3.3-70b-instruct")
+            assert resolved_nvidia["default_headers"] == {"X-Custom": "1"}
+        finally:
+            _PROVIDER_PROFILES.clear()
+            _PROVIDER_PROFILES.update(original)
+
 
 class TestHarnessProfile:
     """Tests for `HarnessProfile`."""
